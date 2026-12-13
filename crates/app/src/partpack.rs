@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use mdm_engine::planner::SavedSegment;
-use mdm_engine::state::{ResumeState, state_path};
+use mdm_engine::state::{ResumeState, remove_state, state_path, state_taken};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -499,7 +499,7 @@ fn numbered(place: &Path, n: u32) -> PathBuf {
 fn free_place(folder: &Path, name: &str) -> Option<PathBuf> {
     let first = folder.join(name);
     let taken = |p: &Path| {
-        p.exists() || mdm_engine::naming::part_path(p).exists() || state_path(p).exists()
+        p.exists() || mdm_engine::naming::part_path(p).exists() || state_taken(&state_path(p))
     };
     std::iter::once(first.clone())
         .chain((2..1000).map(|n| numbered(&first, n)))
@@ -561,7 +561,7 @@ pub fn take(inc: &Incoming, folder: &Path, copying: &Copying) -> Result<PathBuf,
             drop(part);
             // Only what this import made: its part file and resume state.
             let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(state_path(&dest));
+            remove_state(&state_path(&dest));
             Err(e)
         }
     }

@@ -256,7 +256,7 @@ pub async fn download(url: &str, dir: &Path, opts: mdm_engine::Options) -> Resul
         }
     };
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(mdm_engine::state::state_path(&path));
+    mdm_engine::state::remove_state(&mdm_engine::state::state_path(&path));
     let _ = std::fs::remove_file(mdm_engine::naming::part_path(&path));
     body.and_then(|b| {
         if b.len() as u64 > MAX_LIST_BYTES {

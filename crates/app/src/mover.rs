@@ -227,7 +227,9 @@ pub fn guess_video_in(
 
 /// Something of another download, or a file, is at `p` on the disk.
 fn disk_taken(p: &Path) -> bool {
-    p.exists() || naming::part_path(p).exists() || mdm_engine::state::state_path(p).exists()
+    p.exists()
+        || naming::part_path(p).exists()
+        || mdm_engine::state::state_taken(&mdm_engine::state::state_path(p))
 }
 
 /// Pick and reserve a free path in `dir` for `name` (fitted, then numbered), skipping `taken`,
@@ -444,7 +446,8 @@ fn file_job(job: Job, shared: &Shared) -> Outcome {
     (shared.touch)(&dir);
     let came = if replace {
         // Only the file the user agreed to replace: another download's files beside it are not.
-        naming::part_path(&to).exists() || mdm_engine::state::state_path(&to).exists()
+        naming::part_path(&to).exists()
+            || mdm_engine::state::state_taken(&mdm_engine::state::state_path(&to))
     } else {
         disk_taken(&to)
     };
