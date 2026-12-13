@@ -304,6 +304,103 @@ pub fn state_path(dest: &Path) -> PathBuf {
     state_path_in(states_dir(), dest)
 }
 
+/// The second place a state is kept, beside the first: `<dest>.mdm.json` becomes
+/// `<dest>.mdm.alt` (a name without that ending gets `.mdm.alt` after it).
+pub fn alt_of(state_file: &Path) -> PathBuf {
+    let name = state_file.to_string_lossy();
+    let stem = name.strip_suffix(".mdm.json").unwrap_or(&name);
+    PathBuf::from(format!("{stem}.mdm.alt"))
+}
+
+/// What a slot's checksum member starts with; the checksum covers every byte before it.
+#[allow(dead_code)]
+const CHECK_MARK: &[u8] = b",\n  \"check\": \"";
+
+/// The start of a slot written by [`encode_slot`].
+#[allow(dead_code)]
+const SLOT_START: &[u8] = b"{\n  \"seq\": ";
+
+/// What one slot file holds.
+#[allow(dead_code)]
+#[derive(Debug)]
+enum Slot {
+    /// Written whole by [`encode_slot`]: its save number and state.
+    Valid { seq: u64, state: ResumeState },
+    /// A state from before slots, with no save number or checksum.
+    Legacy(ResumeState),
+    /// Torn, damaged or unreadable, and why.
+    Bad(String),
+}
+
+/// The first 16 bytes of the SHA-256 of `bytes`, in hex.
+#[allow(dead_code)]
+fn slot_check(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(&sha2::Sha256::digest(bytes)[..16])
+}
+
+/// A state as a slot: its save number first, then its members, then a checksum of all
+/// before it, so a half-written or mixed-up file never reads as whole.
+#[allow(dead_code)]
+fn encode_slot(state: &ResumeState, seq: u64) -> io::Result<Vec<u8>> {
+    let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+    let members = json
+        .strip_prefix(b"{\n")
+        .and_then(|j| j.strip_suffix(b"\n}"))
+        .ok_or_else(|| io::Error::other("a state is not an object"))?;
+    let mut out = format!("{{\n  \"seq\": {seq},\n").into_bytes();
+    out.extend_from_slice(members);
+    let check = slot_check(&out);
+    out.extend_from_slice(CHECK_MARK);
+    out.extend_from_slice(check.as_bytes());
+    out.extend_from_slice(b"\"\n}\n");
+    Ok(out)
+}
+
+/// Read a slot: one without a save number and checksum is a state from before slots; one with
+/// either must have both, and the checksum must match.
+#[allow(dead_code)]
+fn decode_slot(bytes: &[u8]) -> Slot {
+    #[derive(Deserialize)]
+    struct Meta {
+        seq: Option<u64>,
+        check: Option<String>,
+    }
+    let (state, meta) = match (
+        serde_json::from_slice::<ResumeState>(bytes),
+        serde_json::from_slice::<Meta>(bytes),
+    ) {
+        (Ok(state), Ok(meta)) => (state, meta),
+        (Err(e), _) | (_, Err(e)) => return Slot::Bad(e.to_string()),
+    };
+    let (Some(seq), Some(check)) = (meta.seq, meta.check) else {
+        return match (
+            meta.seq,
+            bytes.windows(CHECK_MARK.len()).any(|w| w == CHECK_MARK),
+        ) {
+            (None, false) => Slot::Legacy(state),
+            _ => Slot::Bad("checksum".into()),
+        };
+    };
+    let Some(at) = bytes
+        .windows(CHECK_MARK.len())
+        .rposition(|w| w == CHECK_MARK)
+    else {
+        return Slot::Bad("checksum".into());
+    };
+    if slot_check(&bytes[..at]) == check {
+        Slot::Valid { seq, state }
+    } else {
+        Slot::Bad("checksum".into())
+    }
+}
+
+/// Whether `bytes` start as a slot [`encode_slot`] wrote (not a state from before slots).
+#[allow(dead_code)]
+fn is_ours(bytes: &[u8]) -> bool {
+    bytes.starts_with(SLOT_START)
+}
+
 /// The folder resume states are kept in instead of beside their downloads, once set.
 static STATES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -757,5 +854,120 @@ mod tests {
             crate::planner::Planner::resume(s.size, 1, &s.segments).is_err(),
             "the state is refused, not counted as progress"
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    fn sample(cursor: u64) -> ResumeState {
+        let url: Url = "http://x/a.bin".parse().unwrap();
+        let mut s = ResumeState::new(
+            url.clone(),
+            url,
+            PathBuf::from("a.bin"),
+            1000,
+            Validators::default(),
+        );
+        s.segments = (0..20)
+            .map(|i| SavedSegment {
+                start: i * 50,
+                cursor: i * 50 + cursor,
+                end: i * 50 + 50,
+            })
+            .collect();
+        s
+    }
+
+    fn is_bad(bytes: &[u8]) -> bool {
+        matches!(decode_slot(bytes), Slot::Bad(_))
+    }
+
+    #[test]
+    fn alt_sits_beside_the_state() {
+        assert_eq!(
+            alt_of(Path::new("C:/d/film.mkv.mdm.json")),
+            PathBuf::from("C:/d/film.mkv.mdm.alt")
+        );
+        assert_eq!(
+            alt_of(Path::new("/x/film.mkv.0123456789abcdef.mdm.json")),
+            PathBuf::from("/x/film.mkv.0123456789abcdef.mdm.alt")
+        );
+        assert_eq!(alt_of(Path::new("/x/odd")), PathBuf::from("/x/odd.mdm.alt"));
+    }
+
+    #[test]
+    fn a_slot_round_trips() {
+        let s = sample(10);
+        let bytes = encode_slot(&s, 7).unwrap();
+        assert!(bytes.starts_with(b"{\n  \"seq\": 7,"));
+        assert!(is_ours(&bytes));
+        match decode_slot(&bytes) {
+            Slot::Valid { seq, state } => {
+                assert_eq!(seq, 7);
+                assert_eq!(state, s);
+            }
+            other => panic!("not valid: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn torn_slots_are_refused() {
+        let a = encode_slot(&sample(10), 7).unwrap();
+        let b = encode_slot(&sample(20), 8).unwrap();
+        let show = |what: &str, bytes: &[u8]| {
+            assert!(is_bad(bytes), "{what}: {:?}", decode_slot(bytes));
+        };
+
+        show("truncated", &b[..b.len() - 10]);
+
+        let mut tail = b.clone();
+        tail.extend_from_slice(&a[a.len() - 40..]);
+        show("b then the end of a", &tail);
+
+        for cut in [512, 64] {
+            if a.len() > cut && b.len() > cut {
+                let mut mixed = b[..cut].to_vec();
+                mixed.extend_from_slice(&a[cut..]);
+                show(&format!("b's first {cut} bytes, then a"), &mixed);
+            }
+        }
+
+        let mut flipped = b.clone();
+        let at = flipped
+            .windows(10)
+            .position(|w| w == b"\"cursor\": ")
+            .unwrap()
+            + 10;
+        flipped[at] = if flipped[at] == b'9' { b'8' } else { b'9' };
+        show("a changed digit", &flipped);
+    }
+
+    #[test]
+    fn an_old_state_is_legacy() {
+        let s = sample(10);
+        let bytes = serde_json::to_vec_pretty(&s).unwrap();
+        assert!(!is_ours(&bytes));
+        match decode_slot(&bytes) {
+            Slot::Legacy(got) => assert_eq!(got, s),
+            other => panic!("not legacy: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_member_still_verifies() {
+        use sha2::Digest;
+        let bytes = encode_slot(&sample(10), 3).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let cut = text.rfind(",\n  \"check\": \"").unwrap();
+        let (head, _) = text.split_at(cut);
+        let head = head.replacen("\"seq\": 3,\n", "\"seq\": 3,\n  \"later\": 1,\n", 1);
+        let check = hex::encode(&sha2::Sha256::digest(head.as_bytes())[..16]);
+        let edited = format!("{head},\n  \"check\": \"{check}\"\n}}\n");
+        match decode_slot(edited.as_bytes()) {
+            Slot::Valid { seq, .. } => assert_eq!(seq, 3),
+            other => panic!("not valid: {other:?}"),
+        }
     }
 }
