@@ -1357,6 +1357,7 @@ mod slot_tests {
         sample(2).write(&p).unwrap();
         #[cfg(any(windows, target_os = "macos"))]
         let born = std::fs::metadata(&p).unwrap().created().unwrap();
+        // sleep-ok: the point of the test is a later overwrite, after the file's creation time was read.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let s3 = sample(3);
         s3.write(&p).unwrap();
