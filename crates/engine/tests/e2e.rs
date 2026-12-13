@@ -211,6 +211,9 @@ async fn a_slow_download_does_not_rewrite_its_state_every_tick() {
         }
     };
     let first = std::fs::read(&state).unwrap();
+    // Saves go to each of the state's two slots in turn: neither is rewritten between flushes.
+    let alt = mdm_engine::state::alt_of(&state);
+    let first_alt = std::fs::read(&alt).ok();
     // Save ticks while bytes trickle in: no flush is due, nothing is rewritten. Waits for the
     // bytes themselves, not a time (#201: on a starved CPU none had come in a second): the first
     // ones, then more, over at least a second (20 ticks; fewer on a starved CPU, never none).
@@ -232,12 +235,18 @@ async fn a_slow_download_does_not_rewrite_its_state_every_tick() {
         first,
         "rewritten between flushes"
     );
+    assert_eq!(
+        std::fs::read(&alt).ok(),
+        first_alt,
+        "the second slot rewritten between flushes"
+    );
     // Pausing always flushes and records the progress.
     dl.cancel();
     let _ = dl.wait().await;
     let last = mdm_engine::state::ResumeState::load(&state).unwrap();
     assert!(last.downloaded() > 0);
-    assert_ne!(std::fs::read(&state).unwrap(), first);
+    let at_first: mdm_engine::state::ResumeState = serde_json::from_slice(&first).unwrap();
+    assert_ne!(last, at_first);
 }
 
 #[tokio::test]
