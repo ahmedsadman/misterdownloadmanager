@@ -2115,6 +2115,40 @@ async fn resume_detects_changed_file() {
     assert!(matches!(err, mdm_engine::Error::FileChanged), "{err}");
 }
 
+/// MDM ended after a download's final rename and before its resume state went: a resume finds
+/// the file whole, asks for nothing, and removes both of the state's slots.
+#[tokio::test]
+async fn a_resume_after_the_final_rename_removes_both_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("done.bin");
+    std::fs::write(&dest, vec![7u8; 1000]).unwrap();
+    let url: url::Url = "http://127.0.0.1:9/done.bin".parse().unwrap();
+    let mut saved = mdm_engine::state::ResumeState::new(
+        url.clone(),
+        url,
+        dest.clone(),
+        1000,
+        Default::default(),
+    );
+    saved.segments = vec![mdm_engine::planner::SavedSegment {
+        start: 0,
+        cursor: 1000,
+        end: 1000,
+    }];
+    let state = mdm_engine::state::state_path(&dest);
+    saved.write(&state).unwrap();
+    saved.write(&state).unwrap();
+    let alt = mdm_engine::state::alt_of(&state);
+    assert!(alt.is_file(), "its second save");
+    let out = Download::resume(state.clone(), Default::default(), fast_opts())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(out.path, dest);
+    assert!(!state.exists() && !alt.exists());
+}
+
 /// #1577: a download paused on one copy goes on when its CDN now also serves another copy (its
 /// own ETag and date, the same digest), on several connections, and the file is whole.
 #[tokio::test]

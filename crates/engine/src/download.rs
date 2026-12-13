@@ -4130,7 +4130,7 @@ async fn run_resume(
     let part = naming::part_path(&saved.dest);
     // A crash between the final rename and removing the state file: the download is complete.
     if !part.exists() && std::fs::metadata(&saved.dest).is_ok_and(|m| m.len() == saved.size) {
-        let _ = std::fs::remove_file(&state_file);
+        remove_state(&state_file);
         shared.set_state(State::Completing);
         return Ok(Outcome {
             path: saved.dest.clone(),
