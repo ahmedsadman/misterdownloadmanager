@@ -105,11 +105,29 @@ impl ResumeState {
     pub fn load(path: &Path) -> Result<Self, String> {
         let s0 = read_if_there(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // A second slot that can't be read is as good as a torn one: the first is taken alone.
-        let s1 = read_if_there(&alt_of(path)).unwrap_or(None);
-        let (at, mut s) = pick(path, s0, s1)?;
-        // What this process wrote last stays: it knows which save came last (a state from
-        // before slots reads as newest until this version's own save replaces it).
-        newest().entry(path.to_owned()).or_insert(at);
+        // When that one is torn too, the error says why the second couldn't be read.
+        let alt = alt_of(path);
+        let (s1, unread) = match read_if_there(&alt) {
+            Ok(s1) => (s1, None),
+            Err(e) => (None, Some(e)),
+        };
+        let first_there = s0.is_some();
+        let (at, mut s) = pick(path, s0, s1).map_err(|why| match unread {
+            Some(e) if first_there => format!("{}: {e}", alt.display()),
+            _ => why,
+        })?;
+        // What this process wrote last is no longer trusted: something else may have saved since
+        // (the CLI's `resume`), or torn the slot it wrote, so the next save looks at the slots
+        // again. But a state from before slots reads as newest until this version's own save
+        // replaces it: then what this process wrote last stays, as it knows which save came last.
+        {
+            let mut known = newest();
+            if at.legacy {
+                known.entry(path.to_owned()).or_insert(at);
+            } else {
+                known.remove(path);
+            }
+        }
         if let Some(v) = s.legacy_validator.take()
             && s.validators == Validators::default()
         {
@@ -140,8 +158,14 @@ impl ResumeState {
 
     /// Write as is (its segments must already be on disk), into the slot not holding the
     /// newest state, so a save cut short leaves that one whole: `path` (the first slot) or its
-    /// [`alt_of`]. A download's first save goes to the first, after removing a second slot an
-    /// earlier download left; a file of someone else's at the second slot's name is an error.
+    /// [`alt_of`]. With no whole state there, the save goes to the first, after removing a second
+    /// slot an earlier download left; a file of someone else's at the second slot's name is an
+    /// error. A new download over a whole state still there goes on from its save number: its
+    /// callers make sure none is (a free name, [`crate::naming::unique_path`]; a state taken up
+    /// only for its own URL; a stream removing the state first).
+    ///
+    /// One writer per path: the slot this process wrote last is taken as the newest, so two
+    /// writing one download's state at once may each write over the other's newest.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         // The states' own folder (Android's), made again if something removed it since.
         if let Some(dir) = states_dir()
@@ -445,8 +469,10 @@ fn is_ours(bytes: &[u8]) -> bool {
     bytes.starts_with(SLOT_START)
 }
 
-/// Where a download's newest state is, by its first slot's path: as this process last wrote it,
-/// or as reading both slots found it before that. The next save goes to the other slot.
+/// Where a download's newest state is, by its first slot's path: as this process last wrote it
+/// (until [`ResumeState::load`] looks at the slots, which may have changed since), or a state from
+/// before slots found in the first. The next save goes to the other slot; without an entry, it
+/// reads both slots first.
 static NEWEST: LazyLock<Mutex<HashMap<PathBuf, Newest>>> = LazyLock::new(Default::default);
 
 /// The slot holding a download's newest state.
@@ -530,16 +556,25 @@ fn pick(
 
 /// `bytes` as the whole of the slot file at `path`: written into the file itself when it is
 /// there (no new file renamed over it, which anti-ransomware tools count against MDM), else
-/// made whole under its name at once, so a crash never leaves half of a new file.
+/// made whole under its name at once, so a crash never leaves half of a new file. One another
+/// program holds a moment (a sync client, a scanner) is tried again a few times, as the rename
+/// that replaced it was (Windows).
 fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(mut file) => {
+    let mut there = None;
+    let opened = craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || {
+        there = Some(std::fs::OpenOptions::new().write(true).open(path)?);
+        Ok(())
+    });
+    match there {
+        Some(mut file) => {
             file.write_all(bytes)?;
             file.set_len(bytes.len() as u64)?;
             craft_atomic::sync_file(&file)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => craft_atomic::atomic_write(path, bytes),
-        Err(e) => Err(e),
+        None => match opened {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => craft_atomic::atomic_write(path, bytes),
+        },
     }
 }
 
@@ -1227,6 +1262,65 @@ mod slot_tests {
         assert_eq!(ResumeState::load(&p), Ok(s2));
     }
 
+    /// The slot this process saved last, torn since behind its back (a sync client, an
+    /// antivirus): a look at the slots finds the other one newest, and the next save goes over
+    /// the torn one, never over the only whole one.
+    #[test]
+    fn a_write_after_loading_a_torn_newest_slot_goes_to_the_torn_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin.mdm.json");
+        let alt = alt_of(&p);
+        let (s1, s2, s3) = (sample(1), sample(2), sample(3));
+        s1.write(&p).unwrap();
+        s2.write(&p).unwrap();
+        tear(&alt, 10);
+        assert_eq!(ResumeState::load(&p), Ok(s1.clone()));
+        s3.write(&p).unwrap();
+        assert_valid(&p, 1, &s1);
+        assert_valid(&alt, 2, &s3);
+        assert_eq!(ResumeState::load(&p), Ok(s3));
+    }
+
+    /// A first slot that is torn beside a second that can't be read (here a folder of its
+    /// name): the error says why the second couldn't be read.
+    #[test]
+    fn a_torn_first_slot_beside_an_unreadable_second_names_the_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin.mdm.json");
+        sample(1).write(&p).unwrap();
+        tear(&p, 10);
+        std::fs::create_dir(alt_of(&p)).unwrap();
+        let e = ResumeState::load(&p).unwrap_err();
+        assert!(e.contains(&alt_of(&p).display().to_string()), "{e}");
+    }
+
+    /// A slot another program holds a moment without letting others write it (a sync client,
+    /// a scanner) is saved once it lets go, as the save that replaced the file was.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_held_a_moment_by_another_program_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin.mdm.json");
+        sample(1).write(&p).unwrap();
+        sample(2).write(&p).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&p)
+            .unwrap();
+        let other = std::thread::spawn(move || {
+            // sleep-ok: the other program lets go of the slot only after the save has found it held.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        let s3 = sample(3);
+        let saved = s3.write(&p);
+        other.join().unwrap();
+        saved.unwrap();
+        assert_valid(&p, 3, &s3);
+    }
+
     #[test]
     fn both_slots_bad_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1352,16 +1446,22 @@ mod slot_tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.bin.mdm.json");
         sample(1).write(&p).unwrap();
-        // A file replaced by a rename keeps its old bytes behind this handle.
+        // A file replaced by a rename keeps its old bytes behind this handle: the check on every
+        // system.
         let mut held = File::open(&p).unwrap();
         sample(2).write(&p).unwrap();
-        #[cfg(any(windows, target_os = "macos"))]
-        let born = std::fs::metadata(&p).unwrap().created().unwrap();
-        // sleep-ok: the point of the test is a later overwrite, after the file's creation time was read.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // On macOS a file renamed over another has a creation time of its own. Not on Windows,
+        // where NTFS gives a file made under a name freed less than 15 s ago the old file's.
+        #[cfg(target_os = "macos")]
+        let born = {
+            let born = std::fs::metadata(&p).unwrap().created().unwrap();
+            // sleep-ok: a file made after this would have a later creation time than the one read.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            born
+        };
         let s3 = sample(3);
         s3.write(&p).unwrap();
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         assert_eq!(std::fs::metadata(&p).unwrap().created().unwrap(), born);
         let mut seen = Vec::new();
         held.rewind().unwrap();

@@ -4958,7 +4958,10 @@ async fn segmented(
     };
     match &result {
         // Not resumable on one connection: the state is useless.
-        Err(Error::NoRanges) => remove_state(&path),
+        Err(Error::NoRanges) => {
+            remove_state(&path);
+            *ctx.shared.last_saved.lock().unwrap() = None;
+        }
         // Complete: the final state stays until `finish` has renamed the part file, so a
         // crash in between still resumes (to an immediate rename).
         Ok(()) | Err(_) => save_state(&ctx, &mut saved, &path, &mut synced, true).await?,
