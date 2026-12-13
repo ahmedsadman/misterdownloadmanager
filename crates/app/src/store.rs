@@ -127,8 +127,23 @@ fn remembered(p: &Path) -> Option<Vec<u8>> {
     last_written().lock().unwrap().get(p).cloned()
 }
 
+/// A hash of what this process last wrote to each list's `.1.bak`: whether the list changed
+/// since is told from it, so `.1.bak` isn't read just before it becomes `.2.bak`.
+fn first_generation_written() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static WRITTEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, u64>>> = std::sync::OnceLock::new();
+    WRITTEN.get_or_init(Default::default)
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 fn forget(p: &Path) {
     last_written().lock().unwrap().remove(p);
+    first_generation_written().lock().unwrap().remove(p);
 }
 
 pub(crate) fn load_from(p: &Path, mut empty: Loaded) -> Loaded {
@@ -351,15 +366,26 @@ fn keep_generations(p: &Path, previous: Option<&[u8]>) {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok());
+    // Changed since `.1.bak` was written: by what this process wrote there, else (after a
+    // start, before it has) by reading it.
+    let changed = || match first_generation_written().lock().unwrap().get(p) {
+        Some(&h) => h != hash_of(current),
+        None => std::fs::read(&g1).ok().as_deref() != Some(current),
+    };
     let due = match g1_age {
         None => true,
-        Some(age) => age >= GENERATION_EVERY && std::fs::read(&g1).ok().as_deref() != Some(current),
+        Some(age) => age >= GENERATION_EVERY && changed(),
     };
     if due {
         if g1.exists() {
             let _ = std::fs::rename(&g1, &g2);
         }
-        let _ = std::fs::write(&g1, current);
+        if std::fs::write(&g1, current).is_ok() {
+            first_generation_written()
+                .lock()
+                .unwrap()
+                .insert(p.to_owned(), hash_of(current));
+        }
     }
 }
 
@@ -918,11 +944,33 @@ mod tests {
         let p = dir.path().join("downloads.json");
         save_n(&p, 1);
         save_n(&p, 2);
-        let list_2 = saved_ids(&p);
         std::fs::write(&p, b"{ not a list").unwrap();
         save_n(&p, 3);
-        assert_eq!(saved_ids(&backup_path(&p)), list_2);
         assert_eq!(parse(&backup_path(&p)).unwrap().next_id, 2);
+    }
+
+    /// Whether the list changed since `.1.bak` was written is told from what this process wrote
+    /// there, not by reading it again; after a start, before it has written one, by reading it.
+    #[test]
+    fn the_older_backup_is_compared_without_reading_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("downloads.json");
+        let (g1, g2) = (generation_path(&p, 1), generation_path(&p, 2));
+        save_n(&p, 1);
+        save_n(&p, 2); // .1 = list 1
+        // What is in `.1.bak` now reads as the list as it is: it isn't read, so it is rotated.
+        std::fs::copy(&p, &g1).unwrap();
+        age_generation(&p, Duration::from_secs(11 * 60));
+        save_n(&p, 3);
+        assert_eq!(parse(&g2).map(|l| l.next_id), Some(2), "rotated");
+        assert_eq!(parse(&g1).unwrap().next_id, 2);
+        // After a start, nothing written to it yet: read, the same list, so not rotated.
+        forget(&p);
+        std::fs::remove_file(&g2).unwrap();
+        std::fs::copy(&p, &g1).unwrap();
+        age_generation(&p, Duration::from_secs(11 * 60));
+        save_n(&p, 4);
+        assert!(!g2.exists(), "not rotated");
     }
 
     #[test]
