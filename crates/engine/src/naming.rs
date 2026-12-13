@@ -1094,7 +1094,7 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let taken = |p: &Path| {
         p.exists()
             || part_path(p).exists()
-            || crate::state::state_path(p).exists()
+            || crate::state::state_taken(&crate::state::state_path(p))
             || is_reserved(p)
     };
     let first = dir.join(name);
@@ -1119,7 +1119,7 @@ pub fn replacing_path(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
     if first.is_dir()
         || part_path(&first).exists()
-        || crate::state::state_path(&first).exists()
+        || crate::state::state_taken(&crate::state::state_path(&first))
         || is_reserved(&first)
     {
         unique_path(dir, name)
@@ -2305,6 +2305,19 @@ mod tests {
         assert_eq!(
             destination(d.path(), "song.mp3"),
             d.path().join("song (1).mp3")
+        );
+    }
+
+    /// The second resume state slot alone also holds the name.
+    #[test]
+    fn a_place_with_only_an_alt_slot_is_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let alt = crate::state::alt_of(&crate::state::state_path(&d.path().join("x.bin")));
+        std::fs::write(&alt, b"{}").unwrap();
+        assert_eq!(destination(d.path(), "x.bin"), d.path().join("x (1).bin"));
+        assert_eq!(
+            replacing_path(d.path(), "x.bin"),
+            d.path().join("x (1).bin")
         );
     }
 
