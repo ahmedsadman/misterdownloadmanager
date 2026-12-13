@@ -218,9 +218,11 @@ pub fn move_unfinished(old: &Path, new: &Path, had_data: bool, disk: &Disk) -> R
     make_folder(new)?;
     let part = old_part.is_file();
     let state = old_state.is_file();
-    // The state as it is to be at the new place. One that can't be read goes as it is, both of
-    // its slots: it couldn't be resumed where it was either (the engine says so), unless its
-    // first was only held a moment (an antivirus scanner) or torn beside a whole second one.
+    // The state as it is to be at the new place. One that can't be read here (held a moment by
+    // an antivirus scanner) is copied as it is, both of its slots, then read at the new place
+    // and rewritten to name it. One that doesn't read there either (both slots damaged), or
+    // can't be rewritten, stays as copied, naming the old place: the engine refuses to resume
+    // it at the new one.
     let rewritten = state
         .then(|| (disk.read_state)(&old_state).ok())
         .flatten()
@@ -272,7 +274,14 @@ pub fn move_unfinished(old: &Path, new: &Path, had_data: bool, disk: &Disk) -> R
                 } else {
                     Ok(())
                 };
-                second.and_then(|()| (disk.copy)(&old_state, &new_state))
+                second
+                    .and_then(|()| (disk.copy)(&old_state, &new_state))
+                    .map(|()| {
+                        if let Ok(mut s) = (disk.read_state)(&new_state) {
+                            s.dest = new.to_owned();
+                            let _ = s.write(&new_state);
+                        }
+                    })
             }
         };
         if let Err(e) = wrote {
@@ -623,13 +632,17 @@ mod tests {
         assert_eq!(there, b"someone's");
     }
 
-    /// Its first slot can't be read when the move looks (held a moment by another program, or
-    /// torn) while its second, MDM's, is whole: both are carried as they are, the second first,
-    /// and the new place resumes from the second; nothing stays at the old place.
+    /// Its state can't be read at the old place when the move looks (held a moment by another
+    /// program), its first slot torn and its second, MDM's, whole: both are carried as they
+    /// are, the second first, then read at the new place and rewritten to name it, so the new
+    /// place resumes from the second's save; nothing stays at the old place.
     #[test]
     fn a_state_that_cant_be_read_is_carried_with_both_slots() {
-        fn held(_: &Path) -> Result<ResumeState, String> {
-            Err("in use by another program".into())
+        fn held(p: &Path) -> Result<ResumeState, String> {
+            if p.parent().and_then(Path::file_name) == Some("a".as_ref()) {
+                return Err("in use by another program".into());
+            }
+            ResumeState::load(p)
         }
         for disk in [&Disk::REAL, &OTHER_DRIVE] {
             let disk = Disk {
@@ -646,7 +659,10 @@ mod tests {
             let new = dir.path().join("b").join("file.bin");
             move_unfinished(&old, &new, true, &disk).unwrap();
             assert!(state_path(&new).is_file() && alt_of(&state_path(&new)).is_file());
-            assert_eq!(ResumeState::load(&state_path(&new)).unwrap(), newest);
+            let moved = ResumeState::load(&state_path(&new)).unwrap();
+            assert_eq!(moved.dest, new, "it names its new place");
+            newest.dest = new.clone();
+            assert_eq!(moved, newest);
             assert_eq!(std::fs::read(part_path(&new)).unwrap(), PART);
             let left: Vec<_> = std::fs::read_dir(old.parent().unwrap()).unwrap().collect();
             assert!(left.is_empty(), "{left:?}");
