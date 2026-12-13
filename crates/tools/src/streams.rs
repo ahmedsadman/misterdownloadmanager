@@ -735,8 +735,9 @@ pub fn fetch(
             return Fetched::Stopped;
         }
         let state = mdm_engine::state::state_path(&s.path);
-        // Whole already (an earlier run's, its merge not done): yt-dlp takes it as it is.
-        if !mdm_engine::state::state_taken(&state) && s.path.is_file() {
+        // Whole already (an earlier run's, its merge not done): yt-dlp takes it as it is. No
+        // state by its first slot, its anchor: a second one alone is no state.
+        if !state.exists() && s.path.is_file() {
             known[i] = std::fs::metadata(&s.path).ok().map(|m| m.len());
             continue;
         }

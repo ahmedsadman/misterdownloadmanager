@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crate::naming;
 use crate::planner::SavedSegment;
-use crate::state::{ResumeState, state_path, state_taken};
+use crate::state::{ResumeState, remove_state, state_path, state_taken};
 
 /// Bytes before each damaged part counted as on disk, so the worker that fetches it compares
 /// them first (the resume overlap check, `Options::verify_overlap`'s default): a server without
@@ -109,7 +109,7 @@ pub fn reopen(
         std::fs::rename(dest, &part)
     });
     if let Err(e) = renamed {
-        let _ = std::fs::remove_file(&saved);
+        remove_state(&saved);
         return Err(e);
     }
     Ok(missing)

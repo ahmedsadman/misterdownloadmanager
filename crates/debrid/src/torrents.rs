@@ -484,7 +484,8 @@ impl RemoteTorrent {
             // downloads beside it, under the engine's next numbered name.
             if !dest.as_os_str().is_empty()
                 && dest.is_file()
-                && !mdm_engine::state::state_taken(&mdm_engine::state::state_path(&dest))
+                // By the state's first slot, its anchor: a second one alone is no state.
+                && !mdm_engine::state::state_path(&dest).exists()
                 && (f.size == 0 || std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size))
             {
                 let mut sh = self.shared.lock().unwrap();

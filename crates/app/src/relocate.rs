@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use mdm_engine::naming::part_path;
 use mdm_engine::state::{self, ResumeState, alt_of, state_path};
 
-/// How files are renamed, copied and deleted, and how much room a folder has: the disk's own
-/// ([`Disk::REAL`]), or a test's (a copy that fails half-way, a drive that is full).
+/// How files are renamed, copied and deleted, how much room a folder has and how a resume state
+/// reads: the disk's own ([`Disk::REAL`]), or a test's (a copy that fails half-way, a drive that
+/// is full, a state another program holds a moment).
 pub struct Disk {
     pub rename: fn(&Path, &Path) -> io::Result<()>,
     /// A copy that is on the disk when it returns (flushed).
@@ -31,6 +32,8 @@ pub struct Disk {
     /// The bytes a new file may take in this folder (or the nearest one above it that exists);
     /// None when the system can't tell (then nothing is refused for it).
     pub free: fn(&Path) -> Option<u64>,
+    /// A download's resume state, the newest whole one of its two slots ([`ResumeState::load`]).
+    pub read_state: fn(&Path) -> Result<ResumeState, String>,
 }
 
 impl Disk {
@@ -39,6 +42,7 @@ impl Disk {
         copy: copy_flushed,
         remove: real_remove,
         free: real_free,
+        read_state: ResumeState::load,
     };
 }
 
@@ -214,10 +218,11 @@ pub fn move_unfinished(old: &Path, new: &Path, had_data: bool, disk: &Disk) -> R
     make_folder(new)?;
     let part = old_part.is_file();
     let state = old_state.is_file();
-    // The state as it is to be at the new place. One that can't be read goes as it is: it
-    // couldn't be resumed where it was either, and the engine says so.
+    // The state as it is to be at the new place. One that can't be read goes as it is, both of
+    // its slots: it couldn't be resumed where it was either (the engine says so), unless its
+    // first was only held a moment (an antivirus scanner) or torn beside a whole second one.
     let rewritten = state
-        .then(|| ResumeState::load(&old_state).ok())
+        .then(|| (disk.read_state)(&old_state).ok())
         .flatten()
         .map(|mut s| {
             s.dest = new.to_owned();
@@ -246,14 +251,32 @@ pub fn move_unfinished(old: &Path, new: &Path, had_data: bool, disk: &Disk) -> R
             let _ = (disk.remove)(&new_part);
         }
     };
-    // 2. Its resume state, naming the new place: from here the move counts as done.
+    // What the move put at the new place for the state, taken back: a second slot it carried
+    // too (nothing was there before it, and a copy cut short may not read as MDM's).
+    let mut carried = false;
+    let undo_state = |carried: bool| {
+        let _ = remove_slots(&new_state, disk);
+        if carried {
+            let _ = (disk.remove)(&new_alt);
+        }
+    };
+    // 2. Its resume state, naming the new place: from here the move counts as done. Copied as
+    // it is, its second slot (MDM's) goes first: the first, whole, marks the move done.
     if state {
         let wrote = match &rewritten {
             Some(s) => s.write(&new_state),
-            None => (disk.copy)(&old_state, &new_state),
+            None => {
+                carried = state::alt_is_ours(&old_state);
+                let second = if carried {
+                    (disk.copy)(&alt_of(&old_state), &new_alt)
+                } else {
+                    Ok(())
+                };
+                second.and_then(|()| (disk.copy)(&old_state, &new_state))
+            }
         };
         if let Err(e) = wrote {
-            let _ = remove_slots(&new_state, disk);
+            undo_state(carried);
             undo_part();
             return Err(e.to_string());
         }
@@ -264,7 +287,7 @@ pub fn move_unfinished(old: &Path, new: &Path, had_data: bool, disk: &Disk) -> R
         && !renamed
         && let Err(e) = (disk.remove)(&old_part)
     {
-        let _ = remove_slots(&new_state, disk);
+        undo_state(carried);
         let _ = (disk.remove)(&new_part);
         return Err(e.to_string());
     }
@@ -304,6 +327,8 @@ pub fn settle(old: &Path, new: &Path, disk: &Disk) -> PathBuf {
         // Renamed there, and it can't come back now: the part file is where it is.
         return new.to_owned();
     }
+    // A state copied as it is, cut short after its second slot: that one goes too.
+    let _ = remove_slots(&new_state, disk);
     old.to_owned()
 }
 
@@ -584,10 +609,83 @@ mod tests {
         std::fs::create_dir_all(next.parent().unwrap()).unwrap();
         std::fs::write(alt_of(&state_path(&next)), b"someone's").unwrap();
         let e = move_unfinished(&new, &next, true, &OTHER_DRIVE).unwrap_err();
-        assert!(e.contains("file.bin.mdm.alt"), "{e}");
+        assert!(
+            e.contains("file.bin.mdm.alt") && e.contains("already there"),
+            "{e}"
+        );
         assert_at(&new, &next);
+        let made: Vec<_> = std::fs::read_dir(next.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(made, ["file.bin.mdm.alt"], "nothing made beside it");
         let there = std::fs::read(alt_of(&state_path(&next))).unwrap();
         assert_eq!(there, b"someone's");
+    }
+
+    /// Its first slot can't be read when the move looks (held a moment by another program, or
+    /// torn) while its second, MDM's, is whole: both are carried as they are, the second first,
+    /// and the new place resumes from the second; nothing stays at the old place.
+    #[test]
+    fn a_state_that_cant_be_read_is_carried_with_both_slots() {
+        fn held(_: &Path) -> Result<ResumeState, String> {
+            Err("in use by another program".into())
+        }
+        for disk in [&Disk::REAL, &OTHER_DRIVE] {
+            let disk = Disk {
+                read_state: held,
+                ..*disk
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let old = unfinished(&dir.path().join("a"), "file.bin");
+            let mut newest = ResumeState::load(&state_path(&old)).unwrap();
+            newest.segments[0].cursor = 15;
+            newest.write(&state_path(&old)).unwrap();
+            // The first slot torn: its save number, no checksum.
+            std::fs::write(state_path(&old), b"{\n  \"seq\": 3,\n  \"vers").unwrap();
+            let new = dir.path().join("b").join("file.bin");
+            move_unfinished(&old, &new, true, &disk).unwrap();
+            assert!(state_path(&new).is_file() && alt_of(&state_path(&new)).is_file());
+            assert_eq!(ResumeState::load(&state_path(&new)).unwrap(), newest);
+            assert_eq!(std::fs::read(part_path(&new)).unwrap(), PART);
+            let left: Vec<_> = std::fs::read_dir(old.parent().unwrap()).unwrap().collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    /// A copy of both slots that fails, or MDM ending after the second slot came, takes back
+    /// what came: the download stays at the old place, whole.
+    #[test]
+    fn a_state_carried_as_it_is_and_cut_short_is_taken_back() {
+        fn held(_: &Path) -> Result<ResumeState, String> {
+            Err("in use by another program".into())
+        }
+        fn no_first_slot(from: &Path, to: &Path) -> io::Result<()> {
+            if to.to_string_lossy().ends_with(".mdm.json") {
+                return Err(io::Error::other("the drive was unplugged"));
+            }
+            copy_flushed(from, to)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let old = unfinished(&dir.path().join("a"), "file.bin");
+        let s = ResumeState::load(&state_path(&old)).unwrap();
+        s.write(&state_path(&old)).unwrap();
+        let new = dir.path().join("b").join("file.bin");
+        let disk = Disk {
+            read_state: held,
+            copy: no_first_slot,
+            ..OTHER_DRIVE
+        };
+        let e = move_unfinished(&old, &new, true, &disk).unwrap_err();
+        assert!(e.contains("unplugged"), "{e}");
+        assert_at(&old, &new);
+        assert!(alt_of(&state_path(&old)).is_file());
+        assert!(!alt_of(&state_path(&new)).exists());
+        // Cut short by MDM's end instead: the next start takes it back.
+        std::fs::copy(alt_of(&state_path(&old)), alt_of(&state_path(&new))).unwrap();
+        assert_eq!(settle(&old, &new, &Disk::REAL), old);
+        assert_at(&old, &new);
+        assert!(!alt_of(&state_path(&new)).exists());
     }
 
     #[test]
