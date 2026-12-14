@@ -1345,15 +1345,10 @@ pub fn own_files(dir: &Path, stem: &str, outputs: bool) -> Vec<PathBuf> {
                 .is_some_and(|rest| yt_dlp_leftover(rest, outputs))
         })
         .map(|e| e.path())
-        .filter(|p| {
-            let name = p.to_string_lossy();
-            match name.strip_suffix(".mdm.alt") {
-                Some(stem) => {
-                    mdm_engine::state::alt_is_ours(Path::new(&format!("{stem}.mdm.json")))
-                }
-                // Another letter case: not the engine's.
-                None => !name.to_lowercase().ends_with(".mdm.alt"),
-            }
+        .filter(|p| match mdm_engine::state::state_of_alt(p) {
+            Some(state) => mdm_engine::state::alt_is_ours(&state),
+            // Another letter case: not the engine's.
+            None => !p.to_string_lossy().to_lowercase().ends_with(".mdm.alt"),
         })
         .collect()
 }

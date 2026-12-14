@@ -393,12 +393,9 @@ pub(crate) async fn fetch_verified_sized(
     }
 }
 
-/// A download that isn't the pinned file, gone with all it left: the file, its part file and its
-/// resume state (both slots, a file of someone else's named like the second staying).
+/// A download that isn't the pinned file, gone with all it left ([`mdm_engine::naming::discard`]).
 fn forget(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(mdm_engine::naming::part_path(path));
-    mdm_engine::state::remove_state(&mdm_engine::state::state_path(path));
+    mdm_engine::naming::discard(path);
 }
 
 /// The SHA-256 of the file at `path`.

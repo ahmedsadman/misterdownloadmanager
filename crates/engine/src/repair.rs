@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crate::naming;
 use crate::planner::SavedSegment;
-use crate::state::{ResumeState, remove_state, state_path, state_taken};
+use crate::state::{ResumeState, place_has_state, remove_state, state_path};
 
 /// Bytes before each damaged part counted as on disk, so the worker that fetches it compares
 /// them first (the resume overlap check, `Options::verify_overlap`'s default): a server without
@@ -90,7 +90,7 @@ pub fn reopen(
     }
     let part = naming::part_path(dest);
     let saved = state_path(dest);
-    if part.exists() || state_taken(&saved) {
+    if part.exists() || place_has_state(dest) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "a part file or resume state is already there",

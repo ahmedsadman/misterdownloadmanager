@@ -32,7 +32,7 @@ use crate::net;
 use crate::planner::{Claim, Planner, WorkerId};
 use crate::sites::{self, PageSays, Refusal};
 use crate::sparse;
-use crate::state::{ResumeState, Validators, remove_state, state_path, state_taken};
+use crate::state::{ResumeState, Validators, remove_state, state_path};
 
 /// Bytes buffered per connection before claiming and writing them. Each batch is one buffer of
 /// exactly this capacity, filled and never grown (`Writer::push`): what a connection holds in
@@ -2354,6 +2354,21 @@ struct Shared {
 }
 
 impl Shared {
+    /// `s` is the resume state as just written (`last_saved`).
+    fn note_saved(&self, s: &ResumeState) {
+        *self.last_saved.lock().unwrap() = Some(s.clone());
+    }
+
+    /// The resume state was removed: none is kept in memory either.
+    fn forget_saved(&self) {
+        *self.last_saved.lock().unwrap() = None;
+    }
+
+    /// The resume state as last written, taken (for `finish`).
+    fn take_saved(&self) -> Option<ResumeState> {
+        self.last_saved.lock().unwrap().take()
+    }
+
     /// Stopped while downloading to `dest` (#1328): the connections are closing, and the download
     /// says so at once; what they received and the resume state are written after, and the
     /// place is held for that long (`naming::settling`).
@@ -4691,13 +4706,14 @@ fn finish(
     // resume takes a server's full answer for a changed file and stops), at the file's place
     // now.
     let state = state_path(original);
-    // The state as `save_state` last wrote it, when it did (the single-connection paths don't).
-    let last_saved = shared.last_saved.lock().unwrap().clone();
-    // Uncompressed (#2643): its resume state is of the bytes as sent, not of the file.
+    // Uncompressed (#2643): its resume state is of the bytes as sent, not of the file. The state
+    // as `save_state` last wrote it, when it did (the single-connection paths don't).
     if keep
         && shared.decode.lock().unwrap().is_empty()
         && shared.view.lock().unwrap().resumable != Some(false)
-        && let Some(mut s) = last_saved.or_else(|| ResumeState::load(&state).ok())
+        && let Some(mut s) = shared
+            .take_saved()
+            .or_else(|| ResumeState::load(&state).ok())
         && s.size == size
         && s.downloaded() == size
     {
@@ -4794,8 +4810,7 @@ fn copy_to_own(part: &Path, to: &Path) -> io::Result<PathBuf> {
         _ => (name, ""),
     };
     // Another download's place (its part or resume state) is not free either.
-    let free =
-        |p: &Path| !p.exists() && !naming::part_path(p).exists() && !state_taken(&state_path(p));
+    let free = |p: &Path| !naming::place_taken(p);
     let candidates = std::iter::once(to.to_owned()).chain(
         (1u32..=999)
             .map(|n| dir.join(format!("{stem} ({n}){ext}")))
@@ -4960,7 +4975,7 @@ async fn segmented(
         // Not resumable on one connection: the state is useless.
         Err(Error::NoRanges) => {
             remove_state(&path);
-            *ctx.shared.last_saved.lock().unwrap() = None;
+            ctx.shared.forget_saved();
         }
         // Complete: the final state stays until `finish` has renamed the part file, so a
         // crash in between still resumes (to an immediate rename).
@@ -5090,7 +5105,7 @@ async fn save_state(
             })
             .await
             .expect("state writer panicked")?;
-            *ctx.shared.last_saved.lock().unwrap() = Some(saved.clone());
+            ctx.shared.note_saved(saved);
         }
         return Ok(());
     }
@@ -5124,7 +5139,7 @@ async fn save_state(
         .await
         .expect("state writer panicked");
         *saved = done?;
-        *ctx.shared.last_saved.lock().unwrap() = Some(saved.clone());
+        ctx.shared.note_saved(saved);
         if synced.covered == 0 {
             synced.took = synced.took.max(began.elapsed().saturating_sub(real));
         }
@@ -5144,7 +5159,7 @@ async fn save_state(
     .await
     .expect("state writer panicked");
     *saved = done?;
-    *ctx.shared.last_saved.lock().unwrap() = Some(saved.clone());
+    ctx.shared.note_saved(saved);
     *synced = Synced {
         at: std::time::Instant::now(),
         bytes,

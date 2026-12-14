@@ -7,6 +7,7 @@
 //! generation as `.corrupt-<unix time>.gen<n>.bak`), its sign-ins stay in the keychain as long as
 //! it is there, and a list that exists but can't be read is never overwritten.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -108,30 +109,39 @@ fn blocked() -> &'static Mutex<HashSet<PathBuf>> {
     BLOCKED.get_or_init(Default::default)
 }
 
-/// The list each path last held, as written by [`write`] or loaded from its own file: what the
-/// next save's backups are made from, so the file isn't read again just before it is replaced.
-fn last_written() -> &'static Mutex<HashMap<PathBuf, Vec<u8>>> {
-    static LAST_WRITTEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, Vec<u8>>>> =
+/// What this process knows of a list's files without reading them again.
+#[derive(Default)]
+struct Remembered {
+    /// The list the path last held, as written by [`write`] or loaded from its own file: what
+    /// the next save's backups are made from, so the file isn't read again just before it is
+    /// replaced.
+    list: Option<Vec<u8>>,
+    /// A hash of what this process last wrote to its `.1.bak`: whether the list changed since is
+    /// told from it, so `.1.bak` isn't read just before it becomes `.2.bak`.
+    first_gen: Option<u64>,
+}
+
+fn remembered_lists() -> &'static Mutex<HashMap<PathBuf, Remembered>> {
+    static REMEMBERED: std::sync::OnceLock<Mutex<HashMap<PathBuf, Remembered>>> =
         std::sync::OnceLock::new();
-    LAST_WRITTEN.get_or_init(Default::default)
+    REMEMBERED.get_or_init(Default::default)
 }
 
 fn remember(p: &Path, bytes: &[u8]) {
-    last_written()
+    remembered_lists()
         .lock()
         .unwrap()
-        .insert(p.to_owned(), bytes.to_vec());
+        .entry(p.to_owned())
+        .or_default()
+        .list = Some(bytes.to_vec());
 }
 
 fn remembered(p: &Path) -> Option<Vec<u8>> {
-    last_written().lock().unwrap().get(p).cloned()
-}
-
-/// A hash of what this process last wrote to each list's `.1.bak`: whether the list changed
-/// since is told from it, so `.1.bak` isn't read just before it becomes `.2.bak`.
-fn first_generation_written() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    static WRITTEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, u64>>> = std::sync::OnceLock::new();
-    WRITTEN.get_or_init(Default::default)
+    remembered_lists()
+        .lock()
+        .unwrap()
+        .get(p)
+        .and_then(|r| r.list.clone())
 }
 
 fn hash_of(bytes: &[u8]) -> u64 {
@@ -142,8 +152,7 @@ fn hash_of(bytes: &[u8]) -> u64 {
 }
 
 fn forget(p: &Path) {
-    last_written().lock().unwrap().remove(p);
-    first_generation_written().lock().unwrap().remove(p);
+    remembered_lists().lock().unwrap().remove(p);
 }
 
 pub(crate) fn load_from(p: &Path, mut empty: Loaded) -> Loaded {
@@ -343,9 +352,8 @@ fn newest_generation(p: &Path) -> Option<ListFile> {
 /// read again, which Acronis Active Protection counts as the first half of a ransomware's
 /// "read, then replace". Without it, the file is read and must parse.
 fn keep_generations(p: &Path, previous: Option<&[u8]>) {
-    let read;
-    let current = match previous {
-        Some(bytes) => bytes,
+    let current: Cow<[u8]> = match previous {
+        Some(bytes) => Cow::Borrowed(bytes),
         None => {
             let Ok(bytes) = std::fs::read(p) else {
                 return;
@@ -356,10 +364,11 @@ fn keep_generations(p: &Path, previous: Option<&[u8]>) {
             if crate::secrets::prepared(|| parse_bytes(&bytes)).is_none() {
                 return;
             }
-            read = bytes;
-            &read
+            Cow::Owned(bytes)
         }
     };
+    let current = &*current;
+    let hash = std::cell::LazyCell::new(|| hash_of(current));
     let _ = std::fs::write(backup_path(p), current);
     let (g1, g2) = (generation_path(p, 1), generation_path(p, 2));
     let g1_age = std::fs::metadata(&g1)
@@ -368,8 +377,9 @@ fn keep_generations(p: &Path, previous: Option<&[u8]>) {
         .and_then(|t| t.elapsed().ok());
     // Changed since `.1.bak` was written: by what this process wrote there, else (after a
     // start, before it has) by reading it.
-    let changed = || match first_generation_written().lock().unwrap().get(p) {
-        Some(&h) => h != hash_of(current),
+    let written = || remembered_lists().lock().unwrap().get(p)?.first_gen;
+    let changed = || match written() {
+        Some(h) => h != *hash,
         None => std::fs::read(&g1).ok().as_deref() != Some(current),
     };
     let due = match g1_age {
@@ -381,10 +391,12 @@ fn keep_generations(p: &Path, previous: Option<&[u8]>) {
             let _ = std::fs::rename(&g1, &g2);
         }
         if std::fs::write(&g1, current).is_ok() {
-            first_generation_written()
+            remembered_lists()
                 .lock()
                 .unwrap()
-                .insert(p.to_owned(), hash_of(current));
+                .entry(p.to_owned())
+                .or_default()
+                .first_gen = Some(*hash);
         }
     }
 }
@@ -973,26 +985,21 @@ mod tests {
         assert!(!g2.exists(), "not rotated");
     }
 
+    /// A list loaded from its own file is remembered; one loaded from a generation is not.
     #[test]
-    fn a_list_loaded_from_a_generation_is_not_remembered() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("downloads.json");
-        save_n(&p, 1);
-        std::fs::copy(&p, generation_path(&p, 1)).unwrap();
-        std::fs::write(&p, b"damaged").unwrap();
-        forget(&p);
-        assert_eq!(load_from(&p, empty()).next_id, 1);
-        assert_eq!(remembered(&p), None);
-    }
-
-    #[test]
-    fn a_list_loaded_from_its_file_is_remembered() {
+    fn only_a_list_loaded_from_its_own_file_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("downloads.json");
         save_n(&p, 1);
         forget(&p);
         load_from(&p, empty());
         assert_eq!(remembered(&p), Some(std::fs::read(&p).unwrap()));
+
+        std::fs::copy(&p, generation_path(&p, 1)).unwrap();
+        std::fs::write(&p, b"damaged").unwrap();
+        forget(&p);
+        assert_eq!(load_from(&p, empty()).next_id, 1);
+        assert_eq!(remembered(&p), None);
     }
 
     #[test]

@@ -107,15 +107,13 @@ impl ResumeState {
         // A second slot that can't be read is as good as a torn one: the first is taken alone.
         // When that one is torn too, the error says why the second couldn't be read.
         let alt = alt_of(path);
-        let (s1, unread) = match read_if_there(&alt) {
-            Ok(s1) => (s1, None),
-            Err(e) => (None, Some(e)),
-        };
-        let first_there = s0.is_some();
-        let (at, mut s) = pick(path, s0, s1).map_err(|why| match unread {
-            Some(e) if first_there => format!("{}: {e}", alt.display()),
-            _ => why,
-        })?;
+        let s1 = read_if_there(&alt);
+        let unread = s1
+            .as_ref()
+            .err()
+            .filter(|_| s0.is_some())
+            .map(|e| format!("{}: {e}", alt.display()));
+        let (at, mut s) = pick(path, s0, s1.ok().flatten()).map_err(|why| unread.unwrap_or(why))?;
         // What this process wrote last is no longer trusted: something else may have saved since
         // (the CLI's `resume`), or torn the slot it wrote, so the next save looks at the slots
         // again. But a state from before slots reads as newest until this version's own save
@@ -175,45 +173,44 @@ impl ResumeState {
             std::fs::create_dir_all(dir)?;
         }
         let alt = alt_of(path);
+        let slot_file = |slot: u8| if slot == 0 { path } else { alt.as_path() };
         let known = newest().get(path).copied();
         let now = match known {
             // Unless something removed that slot unseen since.
-            Some(n) if (if n.slot == 0 { path } else { &alt }).exists() => Some(n),
+            Some(n) if slot_file(n.slot).exists() => Some(n),
             _ => pick(path, read_if_there(path)?, read_if_there(&alt)?)
                 .ok()
                 .map(|(n, _)| n),
         };
-        let (slot, seq) = match now {
-            None => (0, 1),
-            Some(n) if n.legacy => (1, 1),
-            Some(n) => (1 - n.slot, n.seq + 1),
-        };
+        // After a state from before slots (slot 0, save number 0): the second slot, save 1.
+        let (slot, seq) = now.map_or((0, 1), |n| (1 - n.slot, n.seq + 1));
         let bytes = encode_slot(self, seq)?;
-        if now.is_none() || slot == 1 {
-            match alt_there(&alt)? {
-                Some(false) => {
-                    return Err(io::Error::other(format!(
-                        "{}: a file MDM didn't make",
-                        alt.display()
-                    )));
-                }
-                // An earlier download's: its save number must not win over this one's.
-                Some(true) if now.is_none() => match std::fs::remove_file(&alt) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                },
-                _ => {}
-            }
+        let at_alt = if now.is_none() || slot == 1 {
+            alt_there(&alt)?
+        } else {
+            None
+        };
+        if at_alt == Some(false) {
+            return Err(io::Error::other(format!(
+                "{}: a file MDM didn't make",
+                alt.display()
+            )));
         }
-        put(if slot == 0 { path } else { &alt }, &bytes)?;
-        newest().insert(
-            path.to_owned(),
-            Newest {
-                slot,
-                seq,
-                legacy: false,
-            },
-        );
+        // An earlier download's: its save number must not win over this one's.
+        if now.is_none()
+            && at_alt == Some(true)
+            && let Err(e) = std::fs::remove_file(&alt)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        put(slot_file(slot), &bytes)?;
+        let saved = Newest {
+            slot,
+            seq,
+            legacy: false,
+        };
+        newest().insert(path.to_owned(), saved);
         Ok(())
     }
 
@@ -387,6 +384,14 @@ pub fn alt_of(state_file: &Path) -> PathBuf {
     PathBuf::from(format!("{stem}.mdm.alt"))
 }
 
+/// The first slot whose second is `alt` (the inverse of [`alt_of`]): `<x>.mdm.alt` becomes
+/// `<x>.mdm.json`. None for a name not ending in `.mdm.alt` (in that letter case).
+pub fn state_of_alt(alt: &Path) -> Option<PathBuf> {
+    alt.to_string_lossy()
+        .strip_suffix(".mdm.alt")
+        .map(|stem| PathBuf::from(format!("{stem}.mdm.json")))
+}
+
 /// What a slot's checksum member starts with; the checksum covers every byte before it.
 const CHECK_MARK: &[u8] = b",\n  \"check\": \"";
 
@@ -442,31 +447,17 @@ fn decode_slot(bytes: &[u8]) -> Slot {
         (Ok(state), Ok(meta)) => (state, meta),
         (Err(e), _) | (_, Err(e)) => return Slot::Bad(e.to_string()),
     };
-    let (Some(seq), Some(check)) = (meta.seq, meta.check) else {
-        return match (
-            meta.seq,
-            bytes.windows(CHECK_MARK.len()).any(|w| w == CHECK_MARK),
-        ) {
-            (None, false) => Slot::Legacy(state),
-            _ => Slot::Bad("checksum".into()),
-        };
-    };
-    let Some(at) = bytes
+    let mark = bytes
         .windows(CHECK_MARK.len())
-        .rposition(|w| w == CHECK_MARK)
-    else {
-        return Slot::Bad("checksum".into());
-    };
-    if slot_check(&bytes[..at]) == check {
-        Slot::Valid { seq, state }
-    } else {
-        Slot::Bad("checksum".into())
+        .rposition(|w| w == CHECK_MARK);
+    match (meta.seq, meta.check, mark) {
+        (Some(seq), Some(check), Some(at)) if slot_check(&bytes[..at]) == check => {
+            Slot::Valid { seq, state }
+        }
+        // No save number and no checksum mark: from before slots.
+        (None, _, None) => Slot::Legacy(state),
+        _ => Slot::Bad("checksum".into()),
     }
-}
-
-/// Whether `bytes` start as a slot [`encode_slot`] wrote (not a state from before slots).
-fn is_ours(bytes: &[u8]) -> bool {
-    bytes.starts_with(SLOT_START)
 }
 
 /// Where a download's newest state is, by its first slot's path: as this process last wrote it
@@ -499,9 +490,10 @@ fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Whether bytes at a second slot's name are a slot MDM wrote, whole or torn (or empty).
+/// Whether bytes at a second slot's name are a slot MDM wrote ([`encode_slot`]), whole or torn
+/// (or empty).
 fn ours_at_alt(bytes: &[u8]) -> bool {
-    bytes.is_empty() || is_ours(bytes)
+    bytes.is_empty() || bytes.starts_with(SLOT_START)
 }
 
 /// Whether a file is at the second slot's name `alt`, and if so whether MDM made it: only its
@@ -581,11 +573,37 @@ fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Remove a download's resume state: its first slot, and its second when MDM made it (a file
 /// of someone else's of that name stays). One that isn't there is no error.
 pub fn remove_state(state_file: &Path) {
+    forget_cached(state_file);
+    let _ = remove_state_with(state_file, |f| std::fs::remove_file(f));
+}
+
+/// [`remove_state`] through `remove` (a test's disk): the first slot, then the second only when
+/// MDM made it, both tried, the first error returned; one that isn't there is no error. Once
+/// both are gone, which of them held the newest save is forgotten ([`forget_cached`]), so a state
+/// written there later starts afresh.
+pub fn remove_state_with(
+    state_file: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let gone = |f: &Path| match remove(f) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let first = gone(state_file);
+    let second = if alt_is_ours(state_file) {
+        gone(&alt_of(state_file))
+    } else {
+        Ok(())
+    };
+    first.and(second)?;
+    forget_cached(state_file);
+    Ok(())
+}
+
+/// Forget which slot of `state_file` this process wrote last (the files stay): the next save
+/// reads both slots first.
+pub fn forget_cached(state_file: &Path) {
     newest().remove(state_file);
-    let _ = std::fs::remove_file(state_file);
-    if alt_is_ours(state_file) {
-        let _ = std::fs::remove_file(alt_of(state_file));
-    }
 }
 
 /// Whether the second slot beside `state_file` is there and MDM made it (whole or torn).
@@ -596,9 +614,13 @@ pub fn alt_is_ours(state_file: &Path) -> bool {
 /// Whether either slot's name is taken (by a file of someone else's too), so a new download
 /// can't have this state's place.
 pub fn state_taken(state_file: &Path) -> bool {
-    [state_file.to_owned(), alt_of(state_file)]
-        .iter()
-        .any(|p| std::fs::symlink_metadata(p).is_ok())
+    std::fs::symlink_metadata(state_file).is_ok()
+        || std::fs::symlink_metadata(alt_of(state_file)).is_ok()
+}
+
+/// Whether the download at `dest` has a resume state's name taken ([`state_taken`]).
+pub fn place_has_state(dest: &Path) -> bool {
+    state_taken(&state_path(dest))
 }
 
 /// The folder resume states are kept in instead of beside their downloads, once set.
@@ -1088,6 +1110,34 @@ mod slot_tests {
         matches!(decode_slot(bytes), Slot::Bad(_))
     }
 
+    /// Where a slot's checksum member starts.
+    fn check_at(bytes: &[u8]) -> usize {
+        bytes
+            .windows(CHECK_MARK.len())
+            .rposition(|w| w == CHECK_MARK)
+            .unwrap()
+    }
+
+    /// A folder for a download's state, and its first slot's path there.
+    fn slots() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.bin.mdm.json");
+        (dir, p)
+    }
+
+    /// Two saves at `p` (the second in the second slot): what each saved.
+    fn write_twice(p: &Path) -> (ResumeState, ResumeState) {
+        let (s1, s2) = (sample(1), sample(2));
+        s1.write(p).unwrap();
+        s2.write(p).unwrap();
+        (s1, s2)
+    }
+
+    fn assert_unloadable(p: &Path) {
+        let got = ResumeState::load(p);
+        assert!(got.is_err(), "{got:?}");
+    }
+
     #[test]
     fn alt_sits_beside_the_state() {
         assert_eq!(
@@ -1106,7 +1156,7 @@ mod slot_tests {
         let s = sample(10);
         let bytes = encode_slot(&s, 7).unwrap();
         assert!(bytes.starts_with(b"{\n  \"seq\": 7,"));
-        assert!(is_ours(&bytes));
+        assert!(bytes.starts_with(SLOT_START));
         match decode_slot(&bytes) {
             Slot::Valid { seq, state } => {
                 assert_eq!(seq, 7);
@@ -1156,7 +1206,7 @@ mod slot_tests {
     fn an_old_state_is_legacy() {
         let s = sample(10);
         let bytes = serde_json::to_vec_pretty(&s).unwrap();
-        assert!(!is_ours(&bytes));
+        assert!(!bytes.starts_with(SLOT_START));
         match decode_slot(&bytes) {
             Slot::Legacy(got) => assert_eq!(got, s),
             other => panic!("not legacy: {other:?}"),
@@ -1165,12 +1215,14 @@ mod slot_tests {
 
     #[test]
     fn an_unknown_member_still_verifies() {
+        // Built here on its own, not with the module's helpers: it pins the format on disk.
         use sha2::Digest;
         let bytes = encode_slot(&sample(10), 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let cut = text.rfind(",\n  \"check\": \"").unwrap();
         let (head, _) = text.split_at(cut);
         let head = head.replacen("\"seq\": 3,\n", "\"seq\": 3,\n  \"later\": 1,\n", 1);
+        assert!(head.contains("\"later\""), "{head}");
         let check = hex::encode(&sha2::Sha256::digest(head.as_bytes())[..16]);
         let edited = format!("{head},\n  \"check\": \"{check}\"\n}}\n");
         match decode_slot(edited.as_bytes()) {
@@ -1184,11 +1236,7 @@ mod slot_tests {
     #[test]
     fn a_seq_without_a_check_is_torn() {
         let bytes = encode_slot(&sample(10), 7).unwrap();
-        let at = bytes
-            .windows(CHECK_MARK.len())
-            .rposition(|w| w == CHECK_MARK)
-            .unwrap();
-        let mut no_check = bytes[..at].to_vec();
+        let mut no_check = bytes[..check_at(&bytes)].to_vec();
         no_check.extend_from_slice(b"\n}\n");
         assert!(serde_json::from_slice::<serde_json::Value>(&no_check).is_ok());
         assert!(is_bad(&no_check), "{:?}", decode_slot(&no_check));
@@ -1229,8 +1277,7 @@ mod slot_tests {
 
     #[test]
     fn saves_alternate_between_the_slots() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
         let (s1, s2, s3) = (sample(1), sample(2), sample(3));
         s1.write(&p).unwrap();
@@ -1247,12 +1294,10 @@ mod slot_tests {
 
     #[test]
     fn a_torn_newest_slot_falls_back_to_the_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
-        let (s1, s2, s3) = (sample(1), sample(2), sample(3));
-        s1.write(&p).unwrap();
-        s2.write(&p).unwrap();
+        let (s1, s2) = write_twice(&p);
+        let s3 = sample(3);
         let whole = tear(&alt, 10);
         assert_eq!(ResumeState::load(&p), Ok(s1));
         std::fs::write(&alt, whole).unwrap();
@@ -1267,12 +1312,10 @@ mod slot_tests {
     /// the torn one, never over the only whole one.
     #[test]
     fn a_write_after_loading_a_torn_newest_slot_goes_to_the_torn_slot() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
-        let (s1, s2, s3) = (sample(1), sample(2), sample(3));
-        s1.write(&p).unwrap();
-        s2.write(&p).unwrap();
+        let (s1, _) = write_twice(&p);
+        let s3 = sample(3);
         tear(&alt, 10);
         assert_eq!(ResumeState::load(&p), Ok(s1.clone()));
         s3.write(&p).unwrap();
@@ -1285,8 +1328,7 @@ mod slot_tests {
     /// name): the error says why the second couldn't be read.
     #[test]
     fn a_torn_first_slot_beside_an_unreadable_second_names_the_second() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         sample(1).write(&p).unwrap();
         tear(&p, 10);
         std::fs::create_dir(alt_of(&p)).unwrap();
@@ -1300,10 +1342,8 @@ mod slot_tests {
     #[test]
     fn a_slot_held_a_moment_by_another_program_is_still_saved() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
-        sample(1).write(&p).unwrap();
-        sample(2).write(&p).unwrap();
+        let (_dir, p) = slots();
+        write_twice(&p);
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -1323,22 +1363,18 @@ mod slot_tests {
 
     #[test]
     fn both_slots_bad_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
-        sample(1).write(&p).unwrap();
-        sample(2).write(&p).unwrap();
+        let (_dir, p) = slots();
+        write_twice(&p);
         tear(&p, 10);
         tear(&alt_of(&p), 10);
-        let got = ResumeState::load(&p);
-        assert!(got.is_err(), "{got:?}");
+        assert_unloadable(&p);
     }
 
     /// A state from before slots in the first slot is newer than any second slot (an older
     /// version saved last); this version's own saves take over from it one at a time.
     #[test]
     fn a_legacy_slot0_beats_a_higher_seq_alt() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
         let (sa, sb, sc, sd) = (sample(1), sample(2), sample(3), sample(4));
         std::fs::write(&alt, encode_slot(&sb, 50).unwrap()).unwrap();
@@ -1358,19 +1394,16 @@ mod slot_tests {
 
     #[test]
     fn an_orphan_alt_is_not_a_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         std::fs::write(alt_of(&p), encode_slot(&sample(1), 5).unwrap()).unwrap();
-        let got = ResumeState::load(&p);
-        assert!(got.is_err(), "{got:?}");
+        assert_unloadable(&p);
     }
 
     /// A second slot an earlier download left at the same place goes before a new download's
     /// first save, so its higher save number never wins.
     #[test]
     fn a_stale_alt_never_wins_over_a_new_download() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
         std::fs::write(&alt, encode_slot(&sample(9), 50).unwrap()).unwrap();
         let s1 = sample(1);
@@ -1383,8 +1416,7 @@ mod slot_tests {
     /// keeps the place taken.
     #[test]
     fn a_foreign_alt_file_is_never_written_or_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (dir, p) = slots();
         let alt = alt_of(&p);
         std::fs::write(&alt, b"my notes").unwrap();
         let e = sample(1).write(&p).unwrap_err();
@@ -1409,18 +1441,15 @@ mod slot_tests {
 
     #[test]
     fn remove_state_removes_both_slots() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (_dir, p) = slots();
         let alt = alt_of(&p);
         assert!(!state_taken(&p) && !alt_is_ours(&p));
-        sample(1).write(&p).unwrap();
-        sample(2).write(&p).unwrap();
+        write_twice(&p);
         assert!(state_taken(&p) && alt_is_ours(&p));
         remove_state(&p);
         assert!(!p.exists() && !alt.exists());
         assert!(!state_taken(&p));
-        let got = ResumeState::load(&p);
-        assert!(got.is_err(), "{got:?}");
+        assert_unloadable(&p);
         remove_state(&p);
 
         // A torn or empty second slot is still one MDM made.
@@ -1443,8 +1472,7 @@ mod slot_tests {
     #[test]
     fn rewriting_an_existing_slot_does_not_replace_the_file() {
         use std::io::{Read, Seek};
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.bin.mdm.json");
+        let (dir, p) = slots();
         sample(1).write(&p).unwrap();
         // A file replaced by a rename keeps its old bytes behind this handle: the check on every
         // system.
